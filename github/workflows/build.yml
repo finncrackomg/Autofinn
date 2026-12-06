@@ -1,0 +1,281 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Crear proyecto
+        run: |
+          mkdir -p app/src/main/java/com/finn/autotap app/src/main/res/xml app/src/main/res/values
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AutoTap"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.finn.autotap'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.finn.autotap'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="AutoTap">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".TapService"
+                      android:label="AutoTap"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService"/>
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/service_config"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/service_config.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:canPerformGestures="true"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:notificationTimeout="100"
+              android:description="@string/desc"/>
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="desc">Da toques automaticos en la pantalla</string>
+          </resources>
+          EOF
+          cat > app/src/main/java/com/finn/autotap/MainActivity.kt <<'EOF'
+          package com.finn.autotap
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  finish()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/finn/autotap/TapService.kt <<'EOF'
+          package com.finn.autotap
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class TapService : AccessibilityService() {
+
+              private lateinit var wm: WindowManager
+              private lateinit var targetLp: WindowManager.LayoutParams
+              private lateinit var toggle: TextView
+              private lateinit var msText: TextView
+              private val handler = Handler(Looper.getMainLooper())
+              private var running = false
+              private var intervalMs = 1000L
+              private var target: TextView? = null
+              private var panel: LinearLayout? = null
+
+              private val tapper = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      val t = target ?: return
+                      val loc = IntArray(2)
+                      t.getLocationOnScreen(loc)
+                      val path = Path()
+                      path.moveTo(loc[0] + t.width / 2f, loc[1] + t.height / 2f)
+                      val stroke = GestureDescription.StrokeDescription(path, 0L, 50L)
+                      dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+                      handler.postDelayed(this, intervalMs)
+                  }
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun chip(t: String): TextView {
+                  val c = TextView(this)
+                  c.text = t
+                  c.setTextColor(Color.WHITE)
+                  c.textSize = 20f
+                  c.gravity = Gravity.CENTER
+                  c.setPadding(dp(12), dp(6), dp(12), dp(6))
+                  return c
+              }
+
+              private fun drag(handle: View, win: View, lp: WindowManager.LayoutParams) {
+                  var sx = 0f
+                  var sy = 0f
+                  var ox = 0
+                  var oy = 0
+                  handle.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              sx = e.rawX
+                              sy = e.rawY
+                              ox = lp.x
+                              oy = lp.y
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = ox + (e.rawX - sx).toInt()
+                              lp.y = oy + (e.rawY - sy).toInt()
+                              wm.updateViewLayout(win, lp)
+                          }
+                      }
+                      true
+                  }
+              }
+
+              private fun setMs(v: Long) {
+                  intervalMs = v.coerceIn(100L, 60000L)
+                  msText.text = "$intervalMs ms"
+              }
+
+              private fun toggleRun() {
+                  running = !running
+                  toggle.text = if (running) "■" else "▶"
+                  val t = target ?: return
+                  val notTouchable = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                  if (running) {
+                      targetLp.flags = targetLp.flags or notTouchable
+                  } else {
+                      targetLp.flags = targetLp.flags and notTouchable.inv()
+                  }
+                  wm.updateViewLayout(t, targetLp)
+                  handler.removeCallbacks(tapper)
+                  if (running) handler.post(tapper)
+              }
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  if (target != null) return
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+                  val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+
+                  val t = chip("+")
+                  val circle = GradientDrawable()
+                  circle.shape = GradientDrawable.OVAL
+                  circle.setColor(0xBBE53935.toInt())
+                  t.background = circle
+                  targetLp = WindowManager.LayoutParams(dp(48), dp(48), type, flags, PixelFormat.TRANSLUCENT)
+                  targetLp.gravity = Gravity.TOP or Gravity.START
+                  targetLp.x = dp(150)
+                  targetLp.y = dp(300)
+                  wm.addView(t, targetLp)
+                  drag(t, t, targetLp)
+                  target = t
+
+                  val p = LinearLayout(this)
+                  p.orientation = LinearLayout.HORIZONTAL
+                  p.gravity = Gravity.CENTER_VERTICAL
+                  val bg = GradientDrawable()
+                  bg.cornerRadius = dp(28).toFloat()
+                  bg.setColor(0xDD222222.toInt())
+                  p.background = bg
+                  val handle = chip("✥")
+                  val minus = chip("−")
+                  val plus = chip("+")
+                  msText = chip("1000 ms")
+                  msText.textSize = 15f
+                  toggle = chip("▶")
+                  p.addView(handle)
+                  p.addView(minus)
+                  p.addView(msText)
+                  p.addView(plus)
+                  p.addView(toggle)
+                  val panelLp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      type, flags, PixelFormat.TRANSLUCENT
+                  )
+                  panelLp.gravity = Gravity.TOP or Gravity.START
+                  panelLp.x = dp(16)
+                  panelLp.y = dp(80)
+                  wm.addView(p, panelLp)
+                  drag(handle, p, panelLp)
+                  minus.setOnClickListener { setMs(intervalMs - 100L) }
+                  plus.setOnClickListener { setMs(intervalMs + 100L) }
+                  toggle.setOnClickListener { toggleRun() }
+                  panel = p
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onDestroy() {
+                  running = false
+                  handler.removeCallbacks(tapper)
+                  try { target?.let { wm.removeView(it) } } catch (e: Exception) {}
+                  try { panel?.let { wm.removeView(it) } } catch (e: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          EOF
+      - name: Compilar
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoTap
+          path: app/build/outputs/apk/debug/app-debug.apk
